@@ -10,6 +10,7 @@ import os
 import socket
 import struct
 import sys
+import time
 import traceback
 import warnings
 
@@ -17,6 +18,7 @@ from . import VERSION_STRING, _auth, converters, err
 from .charset import charset_by_id, charset_by_name
 from .constants import CLIENT, COMMAND, CR, ER, FIELD_TYPE, SERVER_STATUS
 from .cursors import Cursor
+from .endpoints import EndpointSelector
 from .optionfile import Parser
 from .protocol import (
     EOFPacketWrapper,
@@ -66,6 +68,21 @@ DEFAULT_CHARSET = "utf8mb4"
 
 MAX_PACKET_LEN = 2**24 - 1
 
+# Transport failures that mean this particular endpoint did not behave as a
+# reachable MySQL server.  Other OSErrors (for example a local bind or resource
+# failure) are not blamed on the endpoint and do not cause failover.
+_DIAL_RETRYABLE_ERRNOS = frozenset(
+    (
+        errno.ECONNREFUSED,
+        errno.ETIMEDOUT,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ENETDOWN,
+    )
+)
+
 
 def _pack_int24(n):
     return struct.pack("<I", n)[:3]
@@ -106,6 +123,13 @@ class Connection:
     :param password: Password to use.
     :param database: Database to use, None to not use a particular one.
     :param port: MySQL port to use, default is usually OK. (default: 3306)
+    :param endpoints: An :class:`pymysql.EndpointSelector` describing a complete
+        set of equivalent MySQL servers.  When given, ``host`` and ``port`` are
+        ignored and ``unix_socket`` is rejected.  Each new physical connection
+        starts at the next endpoint in the selector's round-robin order, and a
+        transport failure while dialing or waiting for the server greeting tries
+        the next endpoint.  Authentication and initialization failures never
+        cause failover.
     :param bind_address: When the client has multiple network interfaces, specify
         the interface from which to connect to the host. Argument can be
         a hostname or an IP address.
@@ -183,6 +207,7 @@ class Connection:
         database=None,
         unix_socket=None,
         port=0,
+        endpoints=None,
         charset="",
         collation=None,
         sql_mode=None,
@@ -272,6 +297,13 @@ class Connection:
                     value = _config("ssl-" + key, ssl.get(key))
                     if value:
                         ssl[key] = value
+
+        if endpoints is not None:
+            if not isinstance(endpoints, EndpointSelector):
+                raise TypeError("endpoints must be a pymysql.EndpointSelector")
+            if unix_socket:
+                raise ValueError("endpoints and unix_socket are mutually exclusive")
+        self._endpoint_selector = endpoints
 
         self.ssl = False
         self._ssl_required = False
@@ -608,6 +640,8 @@ class Connection:
         Check if the server is alive.
 
         `reconnect` is deprecated. Create a new connection if you want to reconnect.
+        When ``endpoints`` was configured, a reconnect opens a new physical
+        connection and therefore uses the selector's next endpoint.
 
         :param reconnect: If the connection is closed, reconnect.
         :type reconnect: boolean
@@ -673,6 +707,7 @@ class Connection:
     def connect(self, sock=None):
         self._closed = False
         try:
+            greeted = False
             if sock is None:
                 if self.unix_socket:
                     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -682,33 +717,28 @@ class Connection:
                     self._secure = True
                     if DEBUG:
                         print("connected using unix_socket")
+                elif self._endpoint_selector is not None:
+                    self._connect_with_endpoints()
+                    sock = self._sock
+                    greeted = True
                 else:
-                    kwargs = {}
-                    if self.bind_address is not None:
-                        kwargs["source_address"] = (self.bind_address, 0)
-                    while True:
-                        try:
-                            sock = socket.create_connection(
-                                (self.host, self.port), self.connect_timeout, **kwargs
-                            )
-                            break
-                        except OSError as e:
-                            if e.errno == errno.EINTR:
-                                continue
-                            raise
+                    sock = self._create_tcp_socket(
+                        self.host, self.port, self.connect_timeout
+                    )
                     self.host_info = "socket %s:%d" % (self.host, self.port)
                     if DEBUG:
                         print("connected using socket")
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    self._configure_tcp_socket(sock)
 
-            self._sock = sock
-            sock.settimeout(self._read_timeout)
-            self._current_timeout = self._read_timeout
-            self._rfile = sock.makefile("rb")
-            self._next_seq_id = 0
+            if not greeted:
+                self._sock = sock
+                sock.settimeout(self._read_timeout)
+                self._current_timeout = self._read_timeout
+                self._rfile = sock.makefile("rb")
+                self._next_seq_id = 0
 
-            self._get_server_information()
+                self._get_server_information()
+
             self._request_authentication()
 
             # Send "SET NAMES" query on init for:
@@ -757,6 +787,301 @@ class Connection:
             # But raising AssertionError hides original error.
             # So just reraise it.
             raise
+
+    def _create_tcp_socket(self, host, port, timeout, deadline=None):
+        # socket.create_connection performs a blocking getaddrinfo() and then
+        # applies the timeout to each resolved address. The system DNS lookup
+        # itself cannot be bounded or cancelled by this driver.
+        if deadline is not None:
+            return self._create_tcp_socket_before(host, port, timeout, deadline)
+        kwargs = {}
+        if self.bind_address is not None:
+            kwargs["source_address"] = (self.bind_address, 0)
+        while True:
+            try:
+                return socket.create_connection((host, port), timeout, **kwargs)
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                raise
+
+    def _create_tcp_socket_before(self, host, port, timeout, deadline):
+        """Dial one resolved address at a time within a shared deadline.
+
+        The blocking ``getaddrinfo()`` call is still unbounded (the operating
+        system resolver cannot be cancelled from here), but every resolved
+        address only gets the time left before ``deadline``.  This keeps a host
+        name with several addresses from multiplying the dial timeout.
+        """
+        addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        last_error = None
+        for family, socktype, proto, _canonname, sockaddr in addresses:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock = socket.socket(family, socktype, proto)
+                try:
+                    sock.settimeout(min(float(timeout), remaining))
+                    if self.bind_address is not None:
+                        sock.bind((self.bind_address, 0))
+                    sock.connect(sockaddr)
+                    return sock
+                except OSError as exc:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                    if exc.errno == errno.EINTR:
+                        continue
+                    last_error = exc
+                    break
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                    raise
+            if time.monotonic() >= deadline:
+                break
+        if last_error is not None:
+            raise last_error
+        raise socket.timeout("timed out while connecting to endpoint")
+
+    @staticmethod
+    def _configure_tcp_socket(sock):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+    @staticmethod
+    def _endpoint_label(endpoint):
+        host, port = endpoint
+        if ":" in host:
+            return f"[{host}]:{port}"
+        return f"{host}:{port}"
+
+    @staticmethod
+    def _is_retryable_dial_error(exc):
+        if isinstance(exc, (socket.timeout, TimeoutError, socket.gaierror)):
+            return True
+        return isinstance(exc, OSError) and exc.errno in _DIAL_RETRYABLE_ERRNOS
+
+    @staticmethod
+    def _is_retryable_greeting_error(exc):
+        # Server ERR packets are handled before this predicate is consulted, so
+        # an OperationalError reaching here is a transport failure.  It is
+        # recognized by its 2013 code or by the underlying OSError.
+        if isinstance(exc, (socket.timeout, TimeoutError)):
+            return True
+        if isinstance(exc, OSError) and exc.errno in _DIAL_RETRYABLE_ERRNOS:
+            return True
+        return (
+            isinstance(exc, err.OperationalError)
+            and bool(exc.args)
+            and exc.args[0] == CR.CR_SERVER_LOST
+        )
+
+    def _read_greeting_packet(self, deadline):
+        """Read the first handshake packet before ``deadline``.
+
+        The greeting is read directly from the socket rather than through a
+        ``BufferedReader``.  ``BufferedReader.read(n)`` can issue several
+        underlying reads, each with its own socket timeout, so a server that
+        trickles bytes could otherwise stretch the greeting indefinitely.
+        """
+        header = self._recv_packet_bytes(4, deadline)
+        btrl, btrh, packet_number = struct.unpack("<HBB", header)
+        if packet_number != 0:
+            raise err.InternalError(
+                "Packet sequence number wrong - got %d expected 0" % packet_number
+            )
+        size = btrl + (btrh << 16)
+        data = self._recv_packet_bytes(size, deadline)
+        if DEBUG:
+            dump_packet(data)
+        return MysqlPacket(data, self.encoding)
+
+    def _recv_packet_bytes(self, num_bytes, deadline):
+        """Read exactly ``num_bytes`` before a shared monotonic deadline."""
+        chunks = []
+        remaining = num_bytes
+        while remaining:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise socket.timeout("timed out waiting for the server greeting")
+            self._sock.settimeout(timeout)
+            self._current_timeout = timeout
+            try:
+                chunk = self._sock.recv(remaining)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            if not chunk:
+                raise err.OperationalError(
+                    CR.CR_SERVER_LOST,
+                    "Lost connection to MySQL server during query",
+                )
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def _connect_with_endpoints(self):
+        """Connect to the first endpoint that reaches a valid server greeting.
+
+        Every candidate gets one deadline that covers both dialing and the
+        initial greeting; time spent dialing is not refunded to the greeting.
+        The greeting is read with the remaining time recomputed before each
+        socket read, so a trickling server cannot extend it with a series of
+        just-under-the-timeout reads.
+
+        Once a greeting has been accepted, authentication, TLS, database
+        selection and initialization either succeed or raise; they never switch
+        to another endpoint.  No queries have been sent at this point, so there
+        is no payload, statement or transaction to replay.
+        """
+        selector = self._endpoint_selector
+        candidates = selector._begin_connection()
+        total_budget = min(5.0, float(self.connect_timeout))
+        deadline = time.monotonic() + total_budget
+        last_error = None
+        last_traceback = None
+        last_endpoint = None
+        attempted = 0
+        cooling = 0
+
+        for endpoint in candidates:
+            if selector._is_cooling(endpoint):
+                cooling += 1
+                continue
+
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+
+            attempt_timeout = min(2.0, float(self.connect_timeout), remaining)
+            if self._read_timeout is not None:
+                attempt_timeout = min(attempt_timeout, float(self._read_timeout))
+            if attempt_timeout <= 0:
+                break
+
+            candidate_deadline = now + attempt_timeout
+            attempted += 1
+            self.host = endpoint.host
+            self.port = endpoint.port
+
+            try:
+                sock = self._create_tcp_socket(
+                    endpoint.host,
+                    endpoint.port,
+                    attempt_timeout,
+                    deadline=candidate_deadline,
+                )
+            except BaseException as exc:
+                if self._is_retryable_dial_error(exc):
+                    selector._mark_failed(endpoint)
+                    last_error = exc
+                    last_traceback = traceback.format_exc()
+                    last_endpoint = endpoint
+                    continue
+                raise
+
+            try:
+                self._configure_tcp_socket(sock)
+            except BaseException as exc:
+                with contextlib.suppress(Exception):
+                    sock.close()
+                if self._is_retryable_dial_error(exc):
+                    selector._mark_failed(endpoint)
+                    last_error = exc
+                    last_traceback = traceback.format_exc()
+                    last_endpoint = endpoint
+                    continue
+                raise
+
+            greeting_deadline = min(candidate_deadline, deadline)
+            if time.monotonic() >= greeting_deadline:
+                with contextlib.suppress(OSError):
+                    sock.close()
+                selector._mark_failed(endpoint)
+                last_error = socket.timeout(
+                    "timed out after dialing but before the server greeting"
+                )
+                last_traceback = None
+                last_endpoint = endpoint
+                continue
+
+            old_read_timeout = self._read_timeout
+            self._sock = sock
+            self._rfile = None
+            self._current_timeout = None
+            self._auth_plugin_name = ""
+
+            try:
+                packet = self._read_greeting_packet(greeting_deadline)
+            except BaseException as exc:
+                self._force_close()
+                if self._is_retryable_greeting_error(exc):
+                    selector._mark_failed(endpoint)
+                    last_error = exc
+                    last_traceback = traceback.format_exc()
+                    last_endpoint = endpoint
+                    continue
+                raise
+
+            if packet.is_error_packet():
+                # A server ERR packet is an authoritative answer from this
+                # endpoint.  It is never a transport failure and never causes
+                # failover, even when its code happens to be 2003 or 2013.
+                self._force_close()
+                packet.raise_for_error()
+
+            try:
+                self._get_server_information(packet)
+            except BaseException:
+                self._force_close()
+                raise
+
+            self._rfile = sock.makefile("rb")
+            self._next_seq_id = 1
+            self._current_timeout = old_read_timeout
+            sock.settimeout(old_read_timeout)
+            self.host_info = "socket %s:%d" % (endpoint.host, endpoint.port)
+            if DEBUG:
+                print("connected using socket")
+            return
+
+        labels = ", ".join(self._endpoint_label(endpoint) for endpoint in candidates)
+        if attempted == 0:
+            if cooling == len(candidates):
+                message = (
+                    "No MySQL endpoint is currently available; all configured "
+                    f"endpoints are cooling down after connection failures: {labels}"
+                )
+            else:
+                message = (
+                    "Can't connect to any configured MySQL endpoint before the "
+                    f"routing deadline expired: {labels}"
+                )
+        else:
+            source = (
+                self._endpoint_label(last_endpoint)
+                if last_endpoint is not None
+                else "unknown endpoint"
+            )
+            detail = (
+                f"{type(last_error).__name__}: {last_error}"
+                if last_error is not None
+                else "routing budget exhausted"
+            )
+            message = (
+                "Can't connect to any configured MySQL endpoint "
+                f"({labels}); last error on {source}: {detail}"
+            )
+
+        exc = err.OperationalError(CR.CR_CONN_HOST_ERROR, message)
+        if last_error is not None:
+            exc.original_exception = last_error
+            if last_traceback is not None:
+                exc.traceback = last_traceback
+        raise exc
 
     def write_packet(self, payload):
         """Writes an entire "mysql packet" in its entirety to the network
@@ -1191,9 +1516,10 @@ class Connection:
     def get_proto_info(self):
         return self.protocol_version
 
-    def _get_server_information(self):
+    def _get_server_information(self, packet=None):
         i = 0
-        packet = self._read_packet()
+        if packet is None:
+            packet = self._read_packet()
         data = packet.get_all_data()
 
         self.protocol_version = data[i]

@@ -77,6 +77,7 @@ apilevel = "2.0"
 paramstyle = "pyformat"
 
 from . import connections
+from .endpoints import EndpointSelector
 
 
 class DBAPISet(frozenset):
@@ -155,6 +156,7 @@ __all__ = [
     "DatabaseError",
     "Date",
     "DateFromTicks",
+    "EndpointSelector",
     "Error",
     "IntegrityError",
     "InterfaceError",

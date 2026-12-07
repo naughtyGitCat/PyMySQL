@@ -7,6 +7,63 @@
 This package contains a pure-Python MySQL and MariaDB client library, based on
 [PEP 249](https://www.python.org/dev/peps/pep-0249/).
 
+## Fork differences
+
+This is the [naughtyGitCat/PyMySQL](https://github.com/naughtyGitCat/PyMySQL)
+fork. It tracks the upstream project
+[PyMySQL/PyMySQL](https://github.com/PyMySQL/PyMySQL) and adds one opt-in
+feature that is not present in the corresponding upstream release.
+
+### Multiple equivalent endpoints
+
+An `EndpointSelector` lets `pymysql.connect()` use an explicit list of
+interchangeable endpoints, such as two proxies for the same MySQL database or
+OceanBase tenant with the same read/write access. Do not mix a writer and a
+read-only replica in the same list. Without `endpoints`, existing `host`/`port`
+and `unix_socket` behavior is unchanged.
+
+To use `EndpointSelector`, install the fork rather than the PyPI release:
+
+```sh
+python3 -m pip install 'PyMySQL @ git+https://github.com/naughtyGitCat/PyMySQL.git@main'
+```
+
+``` python
+import os
+
+import pymysql
+
+selector = pymysql.EndpointSelector(
+    [("db-a.example", 3306), ("db-b.example", 3306)],
+    strategy="failover",
+)
+
+connection = pymysql.connect(
+    endpoints=selector,
+    user="app",
+    password=os.environ["MYSQL_PASSWORD"],
+    database="appdb",
+)
+```
+
+- `strategy="round-robin"` (the default): rotates the starting endpoint for
+  each new physical connection.
+- `strategy="failover"`: tries the endpoints in their configured priority
+  order for every new physical connection. Both strategies skip endpoints in
+  cooldown.
+
+Only a transport failure while dialing or waiting for the initial server
+greeting moves to the next endpoint. An explicit server error, TLS failure or
+authentication failure is raised to the caller and is not retried elsewhere.
+Selection happens only when a new physical connection is opened; existing
+connections and their transactions are never moved or replayed. The selector
+holds the rotation cursor and cooldown state and can be shared by many
+connections. It is not a connection pool and does not discover servers or
+check replication roles.
+
+See [Multiple equivalent endpoints](docs/source/user/endpoints.rst) for the
+full API and limits.
+
 ## Requirements
 
 - Python -- one of the following:

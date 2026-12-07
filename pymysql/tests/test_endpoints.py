@@ -251,6 +251,63 @@ class EndpointSelectorTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 pymysql.EndpointSelector(["a.example:3306"], cooldown=value)
 
+    def test_strategy_defaults_to_round_robin_and_is_normalized(self):
+        endpoints = [("a.example", 3306), ("b.example", 3306)]
+        self.assertEqual(pymysql.EndpointSelector(endpoints).strategy, "round-robin")
+        for value in ("round-robin", "ROUND-ROBIN", "RoundRobin", "roundrobin"):
+            with self.subTest(value=value):
+                selector = pymysql.EndpointSelector(endpoints, strategy=value)
+                self.assertEqual(selector.strategy, "round-robin")
+        for value in ("failover", "FAILOVER", "FailOver"):
+            with self.subTest(value=value):
+                selector = pymysql.EndpointSelector(endpoints, strategy=value)
+                self.assertEqual(selector.strategy, "failover")
+
+    def test_invalid_strategy_is_rejected(self):
+        endpoints = [("a.example", 3306)]
+        for value in (
+            "",
+            "fail-over",
+            "round_robin",
+            "round robin",
+            " failover",
+            "failover ",
+            "primary",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                pymysql.EndpointSelector(endpoints, strategy=value)
+            self.assertIn("strategy", str(caught.exception))
+            self.assertIn(repr(value), str(caught.exception))
+
+        for value in (None, 1, b"failover", ["failover"]):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                pymysql.EndpointSelector(endpoints, strategy=value)
+
+    def test_failover_without_endpoints_is_rejected(self):
+        with self.assertRaises(ValueError):
+            pymysql.EndpointSelector([], strategy="failover")
+
+    def test_failover_uses_priority_order_without_advancing_a_cursor(self):
+        endpoints = [("a.example", 3306), ("b.example", 3306), ("c.example", 3307)]
+        selector = pymysql.EndpointSelector(endpoints, strategy="failover")
+        expected = tuple(endpoints)
+        self.assertEqual(tuple(selector._begin_connection()), expected)
+        self.assertEqual(tuple(selector._begin_connection()), expected)
+        self.assertEqual(selector._cursor, 0)
+
+    def test_explicit_round_robin_keeps_rotating_the_cursor(self):
+        endpoints = [("a.example", 3306), ("b.example", 3306)]
+        selector = pymysql.EndpointSelector(endpoints, strategy="ROUND-ROBIN")
+        self.assertEqual(
+            tuple(selector._begin_connection()),
+            (("a.example", 3306), ("b.example", 3306)),
+        )
+        self.assertEqual(
+            tuple(selector._begin_connection()),
+            (("b.example", 3306), ("a.example", 3306)),
+        )
+        self.assertEqual(selector._cursor, 0)
+
     def test_connect_requires_selector_and_rejects_unix_socket(self):
         with self.assertRaises(TypeError):
             pymysql.connect(endpoints=[("a.example", 3306)], user="u")
@@ -308,6 +365,88 @@ class EndpointConnectionTest(unittest.TestCase):
         self.assertEqual(conn2.host, second.host)
         self.assertEqual(conn2.port, second.port)
         self.assertEqual(second.accepts, 1)
+
+    def test_explicit_round_robin_rotates_new_connections(self):
+        first = FakeMySQLServer()
+        second = FakeMySQLServer()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        selector = pymysql.EndpointSelector(
+            [(first.host, first.port), (second.host, second.port)],
+            strategy="RoundRobin",
+        )
+
+        conn1 = self.connect(selector)
+        self.addCleanup(lambda: conn1.open and conn1.close())
+        self.assertEqual(conn1.port, first.port)
+
+        conn2 = self.connect(selector)
+        self.addCleanup(lambda: conn2.open and conn2.close())
+        self.assertEqual(conn2.port, second.port)
+
+        self.assertEqual(first.accepts, 1)
+        self.assertEqual(second.accepts, 1)
+
+    def test_failover_sends_every_new_connection_to_the_first_endpoint(self):
+        first = FakeMySQLServer()
+        second = FakeMySQLServer()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        selector = pymysql.EndpointSelector(
+            [(first.host, first.port), (second.host, second.port)],
+            strategy="failover",
+        )
+
+        for _ in range(3):
+            conn = self.connect(selector)
+            self.addCleanup(lambda conn=conn: conn.open and conn.close())
+            self.assertEqual(conn.host, first.host)
+            self.assertEqual(conn.port, first.port)
+
+        self.assertEqual(first.accepts, 3)
+        self.assertEqual(second.accepts, 0)
+
+    def test_failover_order_cooldown_and_failback(self):
+        primary = FakeMySQLServer(fail_first=1)
+        standby = FakeMySQLServer()
+        self.addCleanup(primary.close)
+        self.addCleanup(standby.close)
+        clock = FakeClock()
+        selector = pymysql.EndpointSelector(
+            [(primary.host, primary.port), (standby.host, standby.port)],
+            strategy="failover",
+            cooldown=1.0,
+            clock=clock,
+        )
+
+        conn1 = self.connect(selector)
+        self.addCleanup(lambda: conn1.open and conn1.close())
+        self.assertEqual(conn1.port, standby.port)
+        self.assertEqual(primary.accepts, 1)
+        self.assertEqual(standby.accepts, 1)
+
+        # While the primary is cooling it must be skipped without network I/O.
+        conn2 = self.connect(selector)
+        self.addCleanup(lambda: conn2.open and conn2.close())
+        self.assertEqual(conn2.port, standby.port)
+        self.assertEqual(primary.accepts, 1)
+        self.assertEqual(standby.accepts, 2)
+
+        # After the cooldown expires a new connection tries the primary again.
+        clock.value += 1.1
+        conn3 = self.connect(selector)
+        self.addCleanup(lambda: conn3.open and conn3.close())
+        self.assertEqual(conn3.port, primary.port)
+        self.assertEqual(primary.accepts, 2)
+        self.assertEqual(standby.accepts, 2)
+
+        # Failback does not migrate or replay the existing standby session.
+        primary_before = len(primary.queries)
+        with conn1.cursor() as cursor:
+            standby_before = len(standby.queries)
+            cursor.execute("SELECT 1")
+        self.assertGreater(len(standby.queries), standby_before)
+        self.assertEqual(len(primary.queries), primary_before)
 
     def test_ping_reconnect_rotates(self):
         first = FakeMySQLServer()

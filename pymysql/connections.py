@@ -125,11 +125,12 @@ class Connection:
     :param port: MySQL port to use, default is usually OK. (default: 3306)
     :param endpoints: An :class:`pymysql.EndpointSelector` describing a complete
         set of equivalent MySQL servers.  When given, ``host`` and ``port`` are
-        ignored and ``unix_socket`` is rejected.  Each new physical connection
-        starts at the next endpoint in the selector's round-robin order, and a
-        transport failure while dialing or waiting for the server greeting tries
-        the next endpoint.  Authentication and initialization failures never
-        cause failover.
+        ignored and ``unix_socket`` is rejected.  The selector's ``strategy``
+        decides the first candidate for each new physical connection:
+        ``"round-robin"`` rotates it, while ``"failover"`` always walks the
+        configured priority order.  Either way, a transport failure while
+        dialing or waiting for the server greeting tries the next endpoint.
+        Authentication and initialization failures never cause failover.
     :param bind_address: When the client has multiple network interfaces, specify
         the interface from which to connect to the host. Argument can be
         a hostname or an IP address.

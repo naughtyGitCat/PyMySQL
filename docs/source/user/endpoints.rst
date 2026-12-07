@@ -32,19 +32,58 @@ item must be a ``(host, port)`` pair or a ``"host:port"`` string with an
 explicit port in 1..65535.  IPv6 string items must use brackets.  Duplicate
 canonical host/port pairs are rejected.
 
+Selection strategies
+--------------------
+
+Pass the keyword-only ``strategy`` argument to choose how a new physical
+connection picks its first candidate.  The accepted values are
+``"round-robin"`` (the default, so existing code is unchanged) and
+``"failover"``.  Matching is case-insensitive, and ``"RoundRobin"`` is
+accepted as ``"roundrobin"``; no other spellings are recognized.  The
+selector rejects unsupported strings with ``ValueError`` and non-string
+values with ``TypeError``.
+
+Round-robin (default)::
+
+    endpoints = pymysql.EndpointSelector(
+        [("db-a.example", 3306), ("db-b.example", 3306)]
+    )
+
+Each new physical connection starts at the next endpoint in rotation, so
+successive connections spread across the list.
+
+Failover::
+
+    endpoints = pymysql.EndpointSelector(
+        [("primary.example", 3306), ("standby.example", 3306)],
+        strategy="failover",
+    )
+
+Every new physical connection tries the configured list in priority order,
+starting again from the first endpoint each time.  The first non-cooling
+endpoint that accepts a connection wins, so as long as the primary accepts new
+connections it receives all of them.  The list is the complete, explicitly
+ordered set of equivalent servers; there is no discovery, health checking or
+weighting.  Failover does not rotate a cursor.
+
 Behavior
 --------
 
-- Each new physical connection starts at the next endpoint in round-robin
-  order.  Statements on an established connection never rotate, so a
-  transaction stays on the server where it began.
+- With ``round-robin`` each new physical connection starts at the next
+  endpoint, and with ``failover`` it starts again at the first configured
+  endpoint.  Either way, selection happens only on a new physical connection;
+  statements on an established connection never move, so a transaction stays
+  on the server where it began.
 - If dialing or waiting for the initial server greeting fails with a
   connection refused, timeout, EOF, reset or DNS error, the next endpoint is
   tried.  Each candidate is attempted at most once, in candidate order.
 - An endpoint that just failed is skipped for about one second.  Skipping is
   purely local and does no network I/O.  The endpoint becomes eligible again
   automatically; there are no background probes and no forced disconnections
-  of existing connections.
+  of existing connections.  With ``failover``, once the preferred endpoint's
+  cooldown expires the next new connection tries it again ("failback").  That
+  failback never preempts or migrates an existing session and never replays a
+  statement.
 - Dialing plus the initial greeting is limited to 2 seconds per candidate and
   5 seconds per connection attempt.  A smaller ``connect_timeout`` or
   ``read_timeout`` caps those limits further.  Dialing time is subtracted from
@@ -56,9 +95,9 @@ Behavior
   query, statement or transaction is replayed.
 - TLS verification uses the selected endpoint's host name.  Explicit SSL and
   trust settings are not relaxed.
-- ``ping(reconnect=True)`` opens a new physical connection, so it uses the
-  same rotation and is the only built-in reconnect path.  Automatic query
-  reconnect is not added.
+- When ``ping(reconnect=True)`` needs to open a new physical connection, it
+  uses the selected strategy.  It is the only built-in reconnect path;
+  queries are not automatically reconnected.
 - A selector may be shared by many connections and threads.  Its rotation
   cursor and cooldown state live in the object; there is no global registry.
 

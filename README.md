@@ -22,11 +22,18 @@ OceanBase tenant with the same read/write access. Do not mix a writer and a
 read-only replica in the same list. Without `endpoints`, existing `host`/`port`
 and `unix_socket` behavior is unchanged.
 
-To use `EndpointSelector`, install the fork rather than the PyPI release:
+To use `EndpointSelector`, install the fork from Git at a fixed commit.
+`pip install PyMySQL` installs the upstream release from PyPI instead:
 
 ```sh
-python3 -m pip install 'PyMySQL @ git+https://github.com/naughtyGitCat/PyMySQL.git@main'
+python3 -m pip install --force-reinstall \
+  'PyMySQL @ git+https://github.com/naughtyGitCat/PyMySQL.git@c091cd8f79eea3978f382ec7121549714ef6c364'
 ```
+
+The fork has the same package name and version as the corresponding PyPI
+release. Use `--force-reinstall` when replacing an existing installation of that
+version; you can omit it in a fresh virtual environment. The import remains
+`import pymysql`.
 
 ``` python
 import os
@@ -75,9 +82,10 @@ full API and limits.
 
 ## Installation
 
-Package is uploaded on [PyPI](https://pypi.org/project/PyMySQL).
+The upstream package is available on [PyPI](https://pypi.org/project/PyMySQL).
+For `EndpointSelector`, use the [fork installation command](#multiple-equivalent-endpoints).
 
-You can install it with pip:
+To install the upstream package:
 
     $ python3 -m pip install PyMySQL
 
